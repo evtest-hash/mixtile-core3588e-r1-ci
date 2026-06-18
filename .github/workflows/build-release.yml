@@ -1,0 +1,174 @@
+name: Build
+run-name: Build with Mixtile ${{ github.event.inputs.board }} Production Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: Select board to build
+        required: true
+        default: CORE3588E-R1
+        type: choice
+        options:
+          - CORE3588E-R1
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      SOURCE_DIR: ${{ github.workspace }}/source
+      RAW_IMAGE_DIR: output/raw/Image
+      CCACHE_DIR: /tmp/buildroot-ccache
+      BOARD: ${{ github.event.inputs.board }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git ssh make gcc libssl-dev liblz4-tool expect g++ patchelf chrpath \
+            gawk texinfo diffstat software-properties-common bison flex fakeroot \
+            cmake gcc-multilib g++-multilib unzip device-tree-compiler libncurses-dev \
+            python3-pip python3-pyelftools bc build-essential zlib1g-dev libbz2-dev \
+            libreadline-dev libsqlite3-dev wget curl llvm libncursesw5-dev xz-utils \
+            tk-dev libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev uuid-dev lzma-dev \
+            libbluetooth-dev u-boot-tools sudo time rsync libmpc-dev bsdmainutils \
+            gettext xxd binfmt-support qemu-user-static git-lfs python-is-python3 \
+            ca-certificates file \
+            ccache
+
+          ccache --version
+          git lfs install
+
+      - name: Install repo
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod a+x /usr/local/bin/repo
+          repo version
+
+      - name: Download source code
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "${SOURCE_DIR}"
+          cd "${SOURCE_DIR}"
+
+          repo init \
+            -u https://github.com/mixtile-rockchip/manifests.git \
+            -b linux-6.1-stan-rkr7 \
+            -m rk3588-linux6.1-stan-rkr7.xml
+
+          repo sync -j"$(nproc)" --force-sync
+          repo forall -c 'git lfs fetch --all && git lfs checkout'
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/buildroot-ccache
+          key: br-ccache-${{ github.event.inputs.board }}-${{ github.sha }}
+          restore-keys: |
+            br-ccache-${{ github.event.inputs.board }}-
+
+      - name: Inject Buildroot ccache config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CFG="${SOURCE_DIR}/buildroot/configs/rockchip_rk3588_mixtile_core3588e_r1_defconfig"
+
+          # Remove any existing ccache settings to avoid duplicates
+          sed -i '/^BR2_CCACHE/d' "$CFG"
+
+          # Append ccache settings
+          echo 'BR2_CCACHE=y' >> "$CFG"
+          echo 'BR2_CCACHE_DIR="/tmp/buildroot-ccache"' >> "$CFG"
+          echo 'BR2_CCACHE_INITIAL_SETUP="--max-size=5G"' >> "$CFG"
+          echo 'BR2_CCACHE_USE_BASEDIR=y' >> "$CFG"
+
+          echo "--- Injected ccache config into $(basename "$CFG") ---"
+          tail -5 "$CFG"
+
+      - name: Build image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "${SOURCE_DIR}"
+
+          # Ensure ccache dir exists and is writable by root (sudo builds as root)
+          mkdir -p "${CCACHE_DIR}"
+          sudo chmod 777 "${CCACHE_DIR}"
+
+          sudo -E ./build.sh chip:rk3588:rockchip_rk3588_mixtile_core3588e_r1_defconfig
+          sudo -E ./build.sh all
+
+      - name: ccache statistics
+        if: always()
+        shell: bash
+        run: |
+          echo "=== ccache statistics ==="
+          ccache -s 2>/dev/null || sudo ccache -s 2>/dev/null || echo "ccache stats unavailable"
+
+      - name: Rename raw image
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DATE=$(date +%Y-%m-%d)
+
+          cd "${SOURCE_DIR}/${RAW_IMAGE_DIR}"
+          sudo mv raw.img "image-raw-format-${BOARD}-Production-Test-${DATE}.img"
+          sudo chown "${USER}:${USER}" "image-raw-format-${BOARD}-Production-Test-${DATE}.img"
+
+          echo "archive_path=${SOURCE_DIR}/${RAW_IMAGE_DIR}/image-raw-format-${BOARD}-Production-Test-${DATE}.img" >> "${GITHUB_OUTPUT}"
+
+      - name: Prepare release metadata
+        id: release_meta
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BUILD_DATE_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          TAG_TIMESTAMP_UTC="$(date -u +%Y%m%d%H%M%S)"
+          TAG_NAME="Production-Test-${TAG_TIMESTAMP_UTC}-${BOARD}"
+
+          echo "build_date_utc=${BUILD_DATE_UTC}" >> "${GITHUB_OUTPUT}"
+          echo "tag_name=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag_name }}
+          name: ${{ github.event.inputs.board }} Production Test Build ${{ github.run_id }}
+          body: |
+            ${{ github.event.inputs.board }} Production Test Image
+            Build Date: ${{ steps.release_meta.outputs.build_date_utc }}
+            Run ID: ${{ github.run_id }}
+          files: ${{ steps.package.outputs.archive_path }}
+          draft: false
+          prerelease: false
+          make_latest: legacy
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean cache
+        if: always()
+        shell: bash
+        run: |
+          sync
+          sudo rm -rf "${SOURCE_DIR}/output"
+          sync
